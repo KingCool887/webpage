@@ -4,7 +4,7 @@ The proxy serves `index.html` and forwards site requests from the embedded page.
 
 ## Capturing game startup errors
 
-The injected page runtime reports uncaught JavaScript exceptions, unhandled promise rejections, and failed element resources to the proxy. It sends only the event type, a shortened message, the source filename, and line/column numbers. It does not send cookies, request bodies, full source URLs, or stack traces. A page sends at most 30 reports per load; the server retains the newest 300 in memory.
+The injected page runtime reports uncaught JavaScript exceptions, unhandled promise rejections, failed element resources, and Web Worker `error`/`messageerror` events to the proxy. It sends only the event type, a shortened message, the source filename, and line/column numbers. It does not send cookies, request bodies, full source URLs, or stack traces. A page sends at most 30 reports per load; the server retains the newest 300 in memory.
 
 After deploying, reload the game and wait for its error screen. In Render's service logs, search for `[client-diag]`. These are the page-side errors associated with the load.
 
@@ -14,4 +14,4 @@ The in-memory list is cleared when Render restarts the process. Render's own con
 
 ## Limits
 
-These diagnostics do not decode encrypted reports sent by the game. They also cannot observe errors in a Web Worker or cross-origin script when the browser withholds its details. An empty diagnostic list means no captured page exception was reported; it does not prove the game initialized successfully.
+These diagnostics do not decode encrypted reports sent by the game, or see failures that the game catches and handles internally. An empty diagnostic list means no captured page or worker exception was reported; it does not prove the game initialized successfully.

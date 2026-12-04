@@ -293,6 +293,31 @@ function rewriteHtml(html, target) {
       var message = reason && (reason.message || reason.name) || reason || 'Unhandled promise rejection';
       reportPageError('unhandledrejection', message, '', 0, 0);
     });
+
+    // Worker exceptions do not bubble to the page's window error handler.
+    // Observe them while preserving the native Worker constructor and events.
+    if (typeof window.Worker === 'function') {
+      var NativeWorker = window.Worker;
+      var WorkerProxy = new Proxy(NativeWorker, {
+        construct: function(target, args, newTarget){
+          var actualNewTarget = newTarget === WorkerProxy ? target : newTarget;
+          var worker = Reflect.construct(target, args, actualNewTarget);
+          try {
+            worker.addEventListener('error', function(event){
+              reportPageError('worker-error', event.message || 'Worker script error', event.filename || args[0], event.lineno, event.colno);
+            });
+            worker.addEventListener('messageerror', function(){
+              reportPageError('worker-messageerror', 'Worker message could not be deserialized', args[0], 0, 0);
+            });
+          } catch {}
+          return worker;
+        }
+      });
+      Object.defineProperty(WorkerProxy, 'name', { value: NativeWorker.name });
+      Object.defineProperty(WorkerProxy, 'toString', { value: NativeWorker.toString.bind(NativeWorker) });
+      WorkerProxy.prototype = NativeWorker.prototype;
+      window.Worker = WorkerProxy;
+    }
   })();</script>`;
 
   if (/<head\b[^>]*>/i.test(out)) out = out.replace(/<head\b[^>]*>/i, h => `${h}${runtime}`);
