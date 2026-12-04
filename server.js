@@ -362,6 +362,28 @@ async function readRequestBody(req, limit = MAX_REQUEST_BYTES) {
   return size ? Buffer.concat(chunks) : undefined;
 }
 
+function shouldLogGameResponse(target) {
+  const host = target.hostname.toLowerCase();
+  const pathname = target.pathname.toLowerCase();
+  if (host === 'matchmaking.deadshot.io') return true;
+  if (host === 'deadshot.io') {
+    return pathname === '/'
+      || /\.(pkg|bin|wasm)$/i.test(pathname)
+      || /worker|draco/i.test(pathname)
+      || pathname.startsWith('/fonts/')
+      || pathname.startsWith('/audio/');
+  }
+  return host.endsWith('.deadshot.io') && /\.(js|pkg|bin|wasm)$/i.test(pathname);
+}
+
+function logGameResponse(req, target, upstream, started, detail = '') {
+  if (!shouldLogGameResponse(target)) return;
+  const contentType = upstream.headers.get('content-type') || 'unknown';
+  const length = upstream.headers.get('content-length') || 'unknown';
+  const range = upstream.headers.get('content-range');
+  console.log(`[game-net] ${req.method} ${target.hostname}${target.pathname} -> ${upstream.status} type=${contentType} length=${length}${range ? ` range=${range}` : ''} elapsed=${Date.now() - started}ms${detail ? ` ${detail}` : ''}`);
+}
+
 async function proxyRequest(req, res, target) {
   const started = Date.now();
   await validatePublicTarget(target);
@@ -398,6 +420,7 @@ async function proxyRequest(req, res, target) {
   }
 
   const upstream = await fetch(target, { method: req.method, headers, body, redirect: 'manual' });
+  logGameResponse(req, target, upstream, started);
 
   const out = new Headers(upstream.headers);
    for (const n of ['content-security-policy','content-security-policy-report-only','x-frame-options',
@@ -452,7 +475,7 @@ async function proxyRequest(req, res, target) {
   }
   if (/application\/json/i.test(ct) || (ct.includes('text/plain') && target.hostname.includes('matchmaking'))) {
     const text = await upstream.text();
-    console.log(`[json] ${target.hostname}${target.pathname.slice(0, 40)} (${text.length}B): ${text.slice(0, 300).replace(/\s+/g, ' ')}`);
+    console.log(`[json] ${target.hostname}${target.pathname.slice(0, 40)} (${text.length}B)`);
     const originToken = Buffer.from(target.origin, 'utf8').toString('base64url');
     const wsScheme = (req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted) ? 'wss' : 'ws';
     const rewritten = text.replace(/(["'])wss?:\/\/[^"']+\1/gi, (match, q) => {
@@ -467,6 +490,22 @@ async function proxyRequest(req, res, target) {
 
   // Stream the response to avoid memory buffering issues with large files
   const ds = Readable.fromWeb(upstream.body);
+  const trackBytes = shouldLogGameResponse(target);
+  let responseBytes = 0;
+  let responseLogged = false;
+  if (trackBytes) {
+    ds.on('data', (chunk) => { responseBytes += chunk.length; });
+    const finishLog = (result) => {
+      if (responseLogged) return;
+      responseLogged = true;
+      logGameResponse(req, target, upstream, started, `streamed=${responseBytes}B ${result}`);
+    };
+    ds.once('end', () => finishLog('complete'));
+    ds.once('error', (error) => finishLog(`stream-error=${error.name || 'Error'}`));
+    res.once('close', () => {
+      if (!res.writableFinished) finishLog('downstream-aborted');
+    });
+  }
   res.writeHead(upstream.status, headerObj);
   ds.on('error', () => { if (!res.destroyed) res.destroy(); });
   res.on('close', () => { if (!res.writableFinished) ds.destroy(); });
