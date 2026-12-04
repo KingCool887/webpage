@@ -649,6 +649,16 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
     refererTarget = proxyHostTargets.get(host);
   }
 
+  // Deadshot's root service worker would be installed on this proxy origin,
+  // which is shared by the launcher and every proxied site. Block its script
+  // server-side as a deterministic isolation test, even if page-side patching
+  // did not intercept the registration call.
+  if (refererTarget === 'https://deadshot.io' && local.pathname === '/sw.js') {
+    console.log('[proxy] blocked Deadshot service worker script');
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end('Service workers are disabled for this proxied site.');
+  }
+
   if (refererTarget) {
     try {
       const target = new URL(local.pathname + local.search, refererTarget);
