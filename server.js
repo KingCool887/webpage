@@ -392,6 +392,15 @@ async function proxyRequest(req, res, target) {
   for (const [k, v] of out.entries()) headerObj[k] = v;
   if (setCookie.length) headerObj['set-cookie'] = setCookie;
 
+  // Fetch represents bodyless responses (notably 304 Not Modified, 204, and
+  // HEAD) with upstream.body === null. Forward those statuses directly instead
+  // of passing null to Readable.fromWeb(), which otherwise turns them into 502s.
+  if (req.method === 'HEAD' || !upstream.body) {
+    if (req.method !== 'HEAD') console.log(`[proxy] bodyless upstream ${req.method} ${target.hostname}${target.pathname} -> ${upstream.status}`);
+    res.writeHead(upstream.status, headerObj);
+    return res.end();
+  }
+
   if (/text\/html|application\/xhtml\+xml/i.test(ct)) {
     const html = rewriteHtml(await upstream.text(), target);
     headerObj['content-type'] = 'text/html; charset=utf-8';
