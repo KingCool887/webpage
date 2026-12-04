@@ -15,6 +15,9 @@ const USERS_PATH = path.join(__dirname, 'users.json');
 const COOKIE_NAME = '__proxy_access';
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_WS_PER_SESSION = 20;
+const MAX_CLIENT_DIAGNOSTICS = 300;
+const clientDiagnostics = [];
+let nextDiagnosticId = 1;
 
 const lastMatchIpByTarget = new Map();   // `${sessionId}:${targetOrigin}` -> 32-hex
 const proxyHostTargets = new Map();       // sanitized req.host -> target origin (for legacy /ws)
@@ -245,6 +248,47 @@ function rewriteHtml(html, target) {
     
     window.WebSocket = WSProxy;
     console.log('[proxy] runtime installed with masked WS proxy');
+
+    // Report page exceptions to the authenticated proxy without sending cookies,
+    // stacks, request bodies, or full source URLs.
+    var diagnosticCount = 0;
+    function reportPageError(kind, message, source, line, column){
+      if (diagnosticCount >= 30) return;
+      diagnosticCount++;
+      var safeMessage = String(message || '').replace(/https?:\/\/[^\s"'<>]+/gi, '<url>').slice(0, 500);
+      var safeSource = '';
+      try {
+        var parsed = new URL(String(source || ''), location.href);
+        safeSource = parsed.pathname.split('/').filter(Boolean).pop() || '(page)';
+      } catch { safeSource = '(unknown)'; }
+      var payload = JSON.stringify({
+        kind: String(kind || 'error').slice(0, 40),
+        message: safeMessage,
+        source: safeSource.slice(0, 120),
+        line: Number(line) || 0,
+        column: Number(column) || 0
+      });
+      NATIVE_FETCH(new URL('/__client-log', location.origin).href, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'text/plain;charset=UTF-8' },
+        body: payload,
+        keepalive: true
+      }).catch(function(){});
+    }
+    window.addEventListener('error', function(event){
+      if (event && event.error) {
+        reportPageError('exception', event.message || event.error.name || 'Script exception', event.filename, event.lineno, event.colno);
+      } else if (event && event.target && event.target !== window && event.target.tagName) {
+        var element = event.target;
+        reportPageError('resource', String(element.tagName).toLowerCase() + ' failed to load', element.src || element.href, 0, 0);
+      }
+    }, true);
+    window.addEventListener('unhandledrejection', function(event){
+      var reason = event && event.reason;
+      var message = reason && (reason.message || reason.name) || reason || 'Unhandled promise rejection';
+      reportPageError('unhandledrejection', message, '', 0, 0);
+    });
   })();</script>`;
 
   if (/<head\b[^>]*>/i.test(out)) out = out.replace(/<head\b[^>]*>/i, h => `${h}${runtime}`);
@@ -267,11 +311,11 @@ function rewriteSetCookie(cookie, target) {
 }
 
 // ---------- request forwarding ----------
-async function readRequestBody(req) {
+async function readRequestBody(req, limit = MAX_REQUEST_BYTES) {
   const chunks = []; let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > MAX_REQUEST_BYTES) throw new Error('Too large');
+    if (size > limit) throw new Error('Too large');
     chunks.push(c);
   }
   return size ? Buffer.concat(chunks) : undefined;
@@ -482,6 +526,36 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
 
   let local;
   try { local = new URL(req.url, `http://${HOST}:${PORT}`); } catch { return res.writeHead(400).end(); }
+
+  if (req.method === 'POST' && local.pathname === '/__client-log') {
+    try {
+      const raw = await readRequestBody(req, 8 * 1024);
+      const item = JSON.parse((raw || Buffer.alloc(0)).toString('utf8'));
+      const entry = {
+        id: nextDiagnosticId++,
+        time: new Date().toISOString(),
+        kind: String(item.kind || 'error').slice(0, 40),
+        message: String(item.message || '').slice(0, 500),
+        source: String(item.source || '').slice(0, 120),
+        line: Math.max(0, Number(item.line) || 0),
+        column: Math.max(0, Number(item.column) || 0),
+      };
+      clientDiagnostics.push(entry);
+      if (clientDiagnostics.length > MAX_CLIENT_DIAGNOSTICS) clientDiagnostics.shift();
+      console.log(`[client-diag] ${JSON.stringify(entry)}`);
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      return res.end();
+    } catch {
+      return res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Invalid diagnostic.');
+    }
+  }
+
+  if (req.method === 'GET' && local.pathname === '/__logs') {
+    const after = Math.max(0, Number(local.searchParams.get('after')) || 0);
+    const entries = clientDiagnostics.filter((entry) => entry.id > after);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ entries, nextId: nextDiagnosticId - 1 }));
+  }
 
   if (local.pathname === '/favicon.ico') return res.writeHead(204).end();
 

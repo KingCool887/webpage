@@ -1,37 +1,17 @@
-## Debugging
+# Render proxy diagnostics
 
-### Server logs
-Every proxied request (`/p/...`) and every WebSocket upgrade is appended to a
-ring buffer (2000 entries) with:
+The proxy serves `index.html` and forwards site requests from the embedded page. Run it with `npm start`; Render supplies the listening port through `PORT`. `users.json` controls which access keys are accepted.
 
-- method, **decoded target URL**, response status, elapsed ms, content-type
-- upstream fetch failures logged with the error message
+## Capturing game startup errors
 
-Also echoed to stdout, so they appear in Render's dashboard log viewer.
+The injected page runtime reports uncaught JavaScript exceptions, unhandled promise rejections, and failed element resources to the proxy. It sends only the event type, a shortened message, the source filename, and line/column numbers. It does not send cookies, request bodies, full source URLs, or stack traces. A page sends at most 30 reports per load; the server retains the newest 300 in memory.
 
-Endpoints (both require the auth cookie):
+After deploying, reload the game and wait for its error screen. In Render's service logs, search for `[client-diag]`. These are the page-side errors associated with the load.
 
-- `GET /__logs` — JSON array of entries with a monotonic `id`
-- `GET /__logs?after=<id>` — only entries newer than `id`
-- `GET /__logs?format=txt` — plaintext, one JSON object per line
+You can also open `/__logs` on the Render service while signed in. It returns the in-memory diagnostic entries as JSON. `/__logs?after=<id>` returns entries newer than the supplied numeric ID. Both routes require the normal proxy access cookie.
 
-### Client logs
-The runtime shim injected into every proxied page patches:
+The in-memory list is cleared when Render restarts the process. Render's own console log retention is separate and may still preserve `[client-diag]` lines.
 
-- `fetch`, `XMLHttpRequest`, `WebSocket`, `navigator.sendBeacon`
-- `document.createElement` for `script` / `link` / `img`
-- `Worker` (logged, not rewritten), `navigator.serviceWorker.register`
-- `window.onerror` (both script and resource errors) and `unhandledrejection`
+## Limits
 
-Each network call is logged with `method URL -> status (ms)` — including the
-original URL and the proxified URL for WebSockets. Entries are batched (25 at a
-time, or every 3s, or on `pagehide`) and POSTed to `/__log`, and mirrored to
-the browser console as `[proxy-log] ...`.
-
-### The Logs panel
-The launcher toolbar has a **Logs** button. Clicking it opens a panel at the
-bottom that polls `/__logs?after=<id>` every 1.5s and shows a merged stream of
-server and client entries. Leave it open while loading Deadshot and it will
-show exactly which request, WebSocket, or resource failed.
-
-For a raw text log: `GET /__logs?format=txt` in a new tab.
+These diagnostics do not decode encrypted reports sent by the game. They also cannot observe errors in a Web Worker or cross-origin script when the browser withholds its details. An empty diagnostic list means no captured page exception was reported; it does not prove the game initialized successfully.
