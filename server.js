@@ -294,6 +294,18 @@ function rewriteHtml(html, target) {
       reportPageError('unhandledrejection', message, '', 0, 0);
     });
 
+    // A target site's service worker would be installed on the shared proxy
+    // origin and could intercept the launcher and other proxied sites.
+    try {
+      var serviceWorkerContainer = navigator.serviceWorker;
+      if (serviceWorkerContainer && typeof serviceWorkerContainer.register === 'function') {
+        serviceWorkerContainer.register = function(scriptURL){
+          reportPageError('serviceworker-blocked', 'Blocked target service worker registration', scriptURL, 0, 0);
+          return Promise.reject(new Error('Service worker registration is disabled in the proxy viewer.'));
+        };
+      }
+    } catch {}
+
     // Worker exceptions do not bubble to the page's window error handler.
     // Observe them while preserving the native Worker constructor and events.
     if (typeof window.Worker === 'function') {
