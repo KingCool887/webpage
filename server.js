@@ -255,7 +255,11 @@ function rewriteHtml(html, target) {
     function reportPageError(kind, message, source, line, column){
       if (diagnosticCount >= 30) return;
       diagnosticCount++;
-      var safeMessage = String(message || '').replace(/https?:\/\/[^\s"'<>]+/gi, '<url>').slice(0, 500);
+      var safeMessage = String(message || '');
+      var urlIndex = safeMessage.indexOf('https://');
+      if (urlIndex < 0) urlIndex = safeMessage.indexOf('http://');
+      if (urlIndex >= 0) safeMessage = safeMessage.slice(0, urlIndex) + '<url>';
+      safeMessage = safeMessage.slice(0, 500);
       var safeSource = '';
       try {
         var parsed = new URL(String(source || ''), location.href);
@@ -570,6 +574,7 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
       else if (m[2] === '/') target.pathname = '/';
     } catch (e) { return res.writeHead(400).end(e.message); }
     return proxyRequest(req, res, target).catch((e) => {
+      console.error(`[proxy] upstream failed ${req.method} ${target.hostname}${target.pathname}: ${e.cause?.code || e.name || 'Error'} ${e.message || e}`);
       if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
       res.end('Upstream failed: ' + e.message);
     });
@@ -603,6 +608,7 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
       const target = new URL(local.pathname + local.search, refererTarget);
       console.log(`[fallback] ${local.pathname} -> ${target.href} (referer: ${req.headers.referer || 'none'})`);
       return proxyRequest(req, res, target).catch((e) => {
+        console.error(`[proxy] fallback upstream failed ${req.method} ${target.hostname}${target.pathname}: ${e.cause?.code || e.name || 'Error'} ${e.message || e}`);
         if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
         res.end('Upstream failed: ' + e.message);
       });
