@@ -4,7 +4,7 @@ The proxy serves `index.html` and forwards site requests from the embedded page.
 
 ## Capturing game startup errors
 
-The injected page runtime reports uncaught JavaScript exceptions, unhandled promise rejections, failed element resources, blocked service-worker registration attempts, and Web Worker `error`/`messageerror` events to the proxy. It sends only the event type, a shortened message, the source filename, and line/column numbers. It does not send cookies, request bodies, full source URLs, or stack traces. A page sends at most 30 reports per load; the server retains the newest 300 in memory. Target service workers are disabled because they would share the proxy's origin with the launcher and every proxied site.
+The injected page runtime reports uncaught JavaScript exceptions, unhandled promise rejections, failed element resources, and blocked service-worker registration attempts to the proxy. It sends only the event type, a shortened message, the source filename, and line/column numbers. It does not send cookies, request bodies, full source URLs, or stack traces. A page sends at most 30 reports per load; the server retains the newest 300 in memory. Target service workers are disabled because they would share the proxy's origin with the launcher and every proxied site. The Worker constructor observer is temporarily disabled for a compatibility control run; game workers are left native.
 
 After deploying, reload the game and wait for its error screen. In Render's service logs, search for `[client-diag]`. These are the page-side errors associated with the load.
 

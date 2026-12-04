@@ -306,9 +306,11 @@ function rewriteHtml(html, target) {
       }
     } catch {}
 
-    // Worker exceptions do not bubble to the page's window error handler.
-    // Observe them while preserving the native Worker constructor and events.
-    if (typeof window.Worker === 'function') {
+    // CONTROL RUN: leave the game's Worker constructor completely native to
+    // test whether wrapping it interferes with Unity startup. Re-enable only
+    // after comparing this run with the WorkerProxy observer enabled.
+    var observeWorkerErrors = false;
+    if (observeWorkerErrors && typeof window.Worker === 'function') {
       var NativeWorker = window.Worker;
       var WorkerProxy = new Proxy(NativeWorker, {
         construct: function(target, args, newTarget){
