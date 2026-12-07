@@ -141,7 +141,7 @@ function rewriteHtml(html, target) {
 
   // runtime: NO WebSocket monkey-patch. Everything else patched.
   const runtime = `<script>(function(){
-    var TARGET_BASE = ${JSON.stringify(target.origin)};
+    var TARGET_BASE = ${JSON.stringify(target.href)};
     var TARGET_HOSTNAME = new URL(TARGET_BASE).hostname;
     var NATIVE_FETCH = window.fetch.bind(window);
     var NATIVE_BEACON = navigator.sendBeacon ? navigator.sendBeacon.bind(navigator) : null;
@@ -154,6 +154,12 @@ function rewriteHtml(html, target) {
       try {
         var current = new URL(value, TARGET_BASE);
         if (current.protocol !== 'http:' && current.protocol !== 'https:') return value;
+        // A relative API URL passed through Request() is already resolved
+        // against the proxy's origin. Rebase that URL to the actual target so
+        // requests such as /youtubei/v1/search do not loop back into this app.
+        if (current.origin === location.origin && !current.pathname.startsWith('/p/') && !current.pathname.startsWith('/_ws/')) {
+          current = new URL(current.pathname + current.search + current.hash, TARGET_BASE);
+        }
         if (current.pathname.indexOf('/p/') === 0) return current.pathname + current.search;
         if (current.pathname.indexOf('/_ws/') === 0) return current.pathname + current.search;
         

@@ -14,12 +14,14 @@
     .tool:hover { background: #232c3b; border-color: #2f3a4c; }
     #stage { flex: 1 1 auto; min-height: 0; display: flex; background: #05070a; }
     #viewer { flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #0b0f16; }
+    #empty-state { position: absolute; inset: 54px 0 0; display: grid; place-items: center; color: #aab5c5; pointer-events: none; }
+    #empty-state[hidden] { display: none; }
   </style>
 </head>
 <body>
   <header id="toolbar">
     <form id="address-form" autocomplete="off" onsubmit="event.preventDefault(); document.getElementById('launch-btn').click();">
-      <input id="address" name="address" type="text" inputmode="url" placeholder="youtube.com" aria-label="Website address" autocomplete="off" spellcheck="false" value="youtube.com">
+      <input id="address" name="address" type="text" inputmode="url" placeholder="Put in a website URL" aria-label="Website address" autocomplete="off" spellcheck="false" value="">
     </form>
     <button id="launch-btn" class="tool" type="button">Launch</button>
   </header>
@@ -27,10 +29,12 @@
     <iframe id="viewer" title="Website view"
       allow="autoplay; fullscreen; gamepad; clipboard-read; clipboard-write; identity-credentials-get"
       referrerpolicy="same-origin"></iframe>
+    <div id="empty-state">Put in a website URL</div>
   </main>
   <script>
     const address = document.querySelector('#address');
     const viewer = document.querySelector('#viewer');
+    const emptyState = document.querySelector('#empty-state');
 
     function toBase64Url(value) {
       const bytes = new TextEncoder().encode(value);
@@ -46,11 +50,12 @@
       let val = address.value.trim();
       if (!val) return;
       if (!val.startsWith('http')) val = 'https://' + val;
-      try { viewer.src = proxyUrl(new URL(val)); }
+      try {
+        viewer.src = proxyUrl(new URL(val));
+        emptyState.hidden = true;
+      }
       catch { alert('Invalid URL'); }
     });
-
-    document.querySelector('#launch-btn').click();
   </script>
 </body>
 </html>
