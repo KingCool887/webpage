@@ -10,7 +10,7 @@ After deploying, reload the game and wait for its error screen. In Render's serv
 
 The proxy also logs `[game-net]` lines for Deadshot's startup files and matchmaking admission request. They include upstream status, content type, declared content length, elapsed time, and (for streamed files) actual bytes forwarded and whether the transfer completed. Query strings and response bodies are omitted.
 
-The launcher and Deadshot HTML responses currently set COOP/COEP headers as a control for Unity Web builds that require cross-origin isolation. This can block third-party resources that bypass the proxy; remove or scope the headers differently if they interfere with other sites.
+The launcher does not set cross-origin isolation headers globally, so embedded sites can load their required cross-origin resources. Deadshot's proxied HTML still receives COEP and CORP headers for its Unity Web build; this does not guarantee cross-origin isolation inside an iframe, which can require COOP/COEP on the top-level document.
 
 You can also open `/__logs` on the Render service while signed in. It returns the in-memory diagnostic entries as JSON. `/__logs?after=<id>` returns entries newer than the supplied numeric ID. Both routes require the normal proxy access cookie.
 

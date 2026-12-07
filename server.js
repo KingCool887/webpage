@@ -684,9 +684,6 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Cross-Origin-Opener-Policy': 'same-origin',
-        'Cross-Origin-Embedder-Policy': 'require-corp',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
       });
       return res.end(page);
     } catch { return res.writeHead(500).end('index.html missing'); }
