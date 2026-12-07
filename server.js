@@ -119,6 +119,16 @@ function rewriteCss(css, base) {
 }
 
 function rewriteHtml(html, target) {
+  // CONTROL BREAK: reproduce the prior injected-runtime parse failure only
+  // for Deadshot. This malformed regex is intentionally emitted as page JS;
+  // it prevents the whole runtime from installing and isolates its effects.
+  const deliberateRuntimeBreak = target.hostname.toLowerCase() === 'deadshot.io'
+    ? "var intentionalUrlScrub = /https?://[^s\"'<>]+/g;"
+    : '';
+  if (deliberateRuntimeBreak) {
+    console.log('[control-break] injecting the deliberate Deadshot runtime regex syntax fault');
+  }
+
   const attrs = ['href', 'src', 'action', 'formaction', 'poster', 'data', 'xlink:href'];
   const ap = new RegExp(`(\\b(?:${attrs.join('|')})\\s*=\\s*)(["'])(.*?)\\2`, 'gis');
   let out = html.replace(ap, (m, p, q, v) => `${p}${q}${resolveLink(v, target)}${q}`);
@@ -138,7 +148,7 @@ function rewriteHtml(html, target) {
   out = out.replace(/\sstyle=(['"])(.*?)\1/gi, (m, q, css) => ` style=${q}${rewriteCss(css, target)}${q}`);
 
   // runtime: NO WebSocket monkey-patch. Everything else patched.
-  const runtime = `<script>(function(){
+  const runtime = `<script>${deliberateRuntimeBreak}(function(){
     var TARGET_BASE = ${JSON.stringify(target.origin)};
     var TARGET_HOSTNAME = new URL(TARGET_BASE).hostname;
     var NATIVE_FETCH = window.fetch.bind(window);
