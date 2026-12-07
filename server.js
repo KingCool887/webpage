@@ -119,16 +119,6 @@ function rewriteCss(css, base) {
 }
 
 function rewriteHtml(html, target) {
-  // CONTROL BREAK: reproduce the prior injected-runtime parse failure only
-  // for Deadshot. This malformed regex is intentionally emitted as page JS;
-  // it prevents the whole runtime from installing and isolates its effects.
-  const deliberateRuntimeBreak = target.hostname.toLowerCase() === 'deadshot.io'
-    ? "var intentionalUrlScrub = /https?://[^s\"'<>]+/g;"
-    : '';
-  if (deliberateRuntimeBreak) {
-    console.log('[control-break] injecting the deliberate Deadshot runtime regex syntax fault');
-  }
-
   const attrs = ['href', 'src', 'action', 'formaction', 'poster', 'data', 'xlink:href'];
   const ap = new RegExp(`(\\b(?:${attrs.join('|')})\\s*=\\s*)(["'])(.*?)\\2`, 'gis');
   let out = html.replace(ap, (m, p, q, v) => `${p}${q}${resolveLink(v, target)}${q}`);
@@ -148,7 +138,7 @@ function rewriteHtml(html, target) {
   out = out.replace(/\sstyle=(['"])(.*?)\1/gi, (m, q, css) => ` style=${q}${rewriteCss(css, target)}${q}`);
 
   // runtime: NO WebSocket monkey-patch. Everything else patched.
-  const runtime = `<script>${deliberateRuntimeBreak}(function(){
+  const runtime = `<script>(function(){
     var TARGET_BASE = ${JSON.stringify(target.origin)};
     var TARGET_HOSTNAME = new URL(TARGET_BASE).hostname;
     var NATIVE_FETCH = window.fetch.bind(window);
@@ -399,7 +389,6 @@ function logGameResponse(req, target, upstream, started, detail = '') {
 async function proxyRequest(req, res, target) {
   const started = Date.now();
   await validatePublicTarget(target);
-  proxyHostTargets.set(String(req.headers.host || '').split(':')[0], target.origin);
 
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
@@ -415,22 +404,23 @@ async function proxyRequest(req, res, target) {
   // Force identity encoding so Content-Length matches the actual bytes sent.
   // Node's fetch decompresses gzip by default, which breaks the Content-Length.
   headers.set('accept-encoding', 'identity');
-  if (req.headers.origin) headers.set('origin', target.origin);
+  let pageOrigin = null;
   if (req.headers.referer) {
     try {
       const r = new URL(req.headers.referer);
       const m = r.pathname.match(/^\/p\/([A-Za-z0-9_-]+)/);
-      if (m) headers.set('referer', decodeTarget(m[1]).href);
+      if (m) {
+        const sourcePage = decodeTarget(m[1]);
+        headers.set('referer', sourcePage.href);
+        pageOrigin = sourcePage.origin;
+      }
     } catch {}
   }
+  if (req.headers.origin) headers.set('origin', pageOrigin || target.origin);
+  proxyHostTargets.set(String(req.headers.host || '').split(':')[0], pageOrigin || target.origin);
 
   const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readRequestBody(req);
   
-  // Log Unity's crash reports!
-  if (target.hostname === 'error.deadshot.io' && body) {
-    console.log(`\n=== UNITY CRASH REPORT ===\n${body.toString()}\n==========================\n`);
-  }
-
   const upstream = await fetch(target, { method: req.method, headers, body, redirect: 'manual' });
   logGameResponse(req, target, upstream, started);
 
@@ -488,7 +478,9 @@ async function proxyRequest(req, res, target) {
   if (/application\/json/i.test(ct) || (ct.includes('text/plain') && target.hostname.includes('matchmaking'))) {
     const text = await upstream.text();
     console.log(`[json] ${target.hostname}${target.pathname.slice(0, 40)} (${text.length}B)`);
-    const originToken = Buffer.from(target.origin, 'utf8').toString('base64url');
+    // WebSocket Origin belongs to the page hosting the game, not the API
+    // endpoint that returned the socket URL (for example matchmaking.deadshot.io).
+    const originToken = Buffer.from(pageOrigin || target.origin, 'utf8').toString('base64url');
     const wsScheme = (req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted) ? 'wss' : 'ws';
     const rewritten = text.replace(/(["'])wss?:\/\/[^"']+\1/gi, (match, q) => {
       const url = match.slice(1, -1);
