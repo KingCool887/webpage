@@ -466,6 +466,13 @@ async function proxyRequest(req, res, target) {
   if (/text\/html|application\/xhtml\+xml/i.test(ct)) {
     const html = rewriteHtml(await upstream.text(), target);
     headerObj['content-type'] = 'text/html; charset=utf-8';
+    if (target.hostname.toLowerCase() === 'deadshot.io') {
+      // Unity Web builds that use SharedArrayBuffer need a cross-origin
+      // isolated document. The original headers are removed above because
+      // this proxy changes the document origin, so provide the policy here.
+      headerObj['cross-origin-embedder-policy'] = 'require-corp';
+      headerObj['cross-origin-resource-policy'] = 'cross-origin';
+    }
     res.writeHead(upstream.status, headerObj);
     return res.end(html);
   }
@@ -672,7 +679,13 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
   if (req.method === 'GET' && local.pathname === '/') {
     try {
       const page = fs.readFileSync(PAGE_PATH, 'utf8');
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      });
       return res.end(page);
     } catch { return res.writeHead(500).end('index.html missing'); }
   }
