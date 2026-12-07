@@ -48,7 +48,9 @@ function sessionId(req) {
 
 function checkAuth(req, res) {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
-  const q = url.searchParams.get('key');
+  // The access key is accepted only on the launcher URL. Proxied sites use
+  // ordinary `key` query parameters for their own APIs (including YouTube).
+  const q = url.pathname === '/' ? url.searchParams.get('key') : null;
   if (q) {
     if (!VALID_KEYS.has(q)) {
       res.writeHead(401, { 'Content-Type': 'text/plain' });
