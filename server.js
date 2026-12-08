@@ -1,5 +1,4 @@
 const http = require('node:http');
-const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
@@ -38,6 +37,8 @@ let nextDiagnosticId = 1;
 const lastMatchIpByTarget = new Map();   // `${sessionId}:${targetOrigin}` -> 32-hex
 const proxyHostTargets = new Map();       // sanitized req.host -> target origin (for legacy /ws)
 const wsCountByKey = new Map();
+const youtubeVideoHostBySession = new Map();
+const YOUTUBE_VIDEO_HOST_TTL_MS = 5 * 60 * 1000;
 
 // ---------- users ----------
 let VALID_KEYS = new Set();
@@ -112,78 +113,12 @@ async function validatePublicTarget(t) {
   const h = t.hostname.toLowerCase();
   
   // Bypass validation for known game domains to prevent dynamic DNS errors
-  if (h.endsWith('.party.deadshot.io') || h === 'party.deadshot.io' || h === 'matchmaking.deadshot.io') return null;
+  if (h.endsWith('.party.deadshot.io') || h === 'party.deadshot.io' || h === 'matchmaking.deadshot.io') return;
   
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) throw new Error('Local addr.');
-  const family = net.isIP(h);
-  if (family) {
-    if (isPrivateAddress(h)) throw new Error('Private addr.');
-    return [{ address: h, family }];
-  }
+  if (net.isIP(h)) { if (isPrivateAddress(h)) throw new Error('Private addr.'); return; }
   const ans = await lookup(h, { all: true, verbatim: true });
   if (!ans.length || ans.some(a => isPrivateAddress(a.address))) throw new Error('Did not resolve public.');
-  return ans;
-}
-
-function requestUpstream(target, { method, headers, body, addresses }) {
-  const transport = target.protocol === 'https:' ? https : http;
-  return new Promise((resolve, reject) => {
-    const requestHeaders = Object.fromEntries(headers.entries());
-    if (body != null && !Object.keys(requestHeaders).some((name) => name.toLowerCase() === 'content-length')) {
-      requestHeaders['content-length'] = String(body.length);
-    }
-    const options = {
-      method,
-      headers: requestHeaders,
-    };
-    if (addresses?.length) {
-      // Pin the connection to the exact public addresses checked above. This
-      // avoids a second DNS lookup changing/failing between validation and
-      // connect, while the URL hostname still supplies Host and TLS SNI.
-      options.lookup = (_hostname, lookupOptions, callback) => {
-        const requestedFamily = typeof lookupOptions === 'number' ? lookupOptions : lookupOptions?.family;
-        const matching = requestedFamily ? addresses.filter((a) => a.family === requestedFamily) : addresses;
-        const candidates = matching.length ? matching : addresses;
-        if (lookupOptions && typeof lookupOptions === 'object' && lookupOptions.all) {
-          callback(null, candidates.map(({ address, family }) => ({ address, family })));
-          return;
-        }
-        callback(null, candidates[0].address, candidates[0].family);
-      };
-    }
-
-    const request = transport.request(target, options, (response) => {
-      const responseHeaders = new Headers();
-      for (const [name, value] of Object.entries(response.headers)) {
-        if (value == null) continue;
-        if (Array.isArray(value)) {
-          for (const item of value) responseHeaders.append(name, item);
-        } else {
-          responseHeaders.append(name, value);
-        }
-      }
-
-      const status = response.statusCode || 502;
-      const responseBody = method === 'HEAD' || [204, 304].includes(status)
-        ? null
-        : Readable.toWeb(response);
-      if (!responseBody) response.resume();
-
-      resolve({
-        status,
-        headers: responseHeaders,
-        body: responseBody,
-        text: async () => {
-          if (!responseBody) return '';
-          const chunks = [];
-          for await (const chunk of Readable.fromWeb(responseBody)) chunks.push(chunk);
-          return Buffer.concat(chunks).toString('utf8');
-        },
-      });
-    });
-    request.once('error', reject);
-    request.end(body);
-  });
 }
 
 // ---------- rewriting ----------
@@ -476,9 +411,31 @@ function logGameResponse(req, target, upstream, started, detail = '') {
   console.log(`[game-net] ${req.method} ${target.hostname}${target.pathname} -> ${upstream.status} type=${contentType} length=${length}${range ? ` range=${range}` : ''} elapsed=${Date.now() - started}ms${detail ? ` ${detail}` : ''}`);
 }
 
+function isYoutubeVideoHost(hostname) {
+  return /^rr\d+---sn-[a-z0-9-]+\.googlevideo\.com$/i.test(hostname);
+}
+
 async function proxyRequest(req, res, target) {
   const started = Date.now();
-  const addresses = await validatePublicTarget(target);
+  const originalTargetOrigin = target.origin;
+  const isYoutubeVideoRequest = target.pathname === '/videoplayback' && isYoutubeVideoHost(target.hostname);
+  try {
+    await validatePublicTarget(target);
+  } catch (error) {
+    const previous = youtubeVideoHostBySession.get(sessionId(req));
+    const fallbackHost = previous && Date.now() - previous.seenAt < YOUTUBE_VIDEO_HOST_TTL_MS
+      ? previous.hostname
+      : null;
+    if (!isYoutubeVideoRequest || error.code !== 'ENOTFOUND' || !fallbackHost || fallbackHost === target.hostname.toLowerCase()) {
+      throw error;
+    }
+
+    const originalHost = target.hostname.toLowerCase();
+    target = new URL(target.href);
+    target.hostname = fallbackHost;
+    await validatePublicTarget(target);
+    console.log(`[youtube] video CDN DNS miss for ${originalHost}; retrying through recent working CDN host`);
+  }
 
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
@@ -491,8 +448,8 @@ async function proxyRequest(req, res, target) {
     .filter(c => c && !c.startsWith(COOKIE_NAME + '=')).join('; ');
   if (cookie) headers.set('cookie', cookie);
   
-  // Request identity encoding so the upstream Content-Length matches the
-  // bytes streamed back by Node's HTTP client.
+  // Force identity encoding so Content-Length matches the actual bytes sent.
+  // Node's fetch decompresses gzip by default, which breaks the Content-Length.
   headers.set('accept-encoding', 'identity');
   let pageOrigin = null;
   if (req.headers.referer) {
@@ -506,7 +463,7 @@ async function proxyRequest(req, res, target) {
       }
     } catch {}
   }
-  if (req.headers.origin) headers.set('origin', pageOrigin || target.origin);
+  if (req.headers.origin) headers.set('origin', pageOrigin || originalTargetOrigin);
   const proxyHost = String(req.headers.host || '').split(':')[0];
   const isPageNavigation = req.headers['sec-fetch-mode'] === 'navigate'
     || ['document', 'iframe'].includes(req.headers['sec-fetch-dest']);
@@ -517,8 +474,11 @@ async function proxyRequest(req, res, target) {
 
   const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readRequestBody(req);
   
-  const upstream = await requestUpstream(target, { method: req.method, headers, body, addresses });
+  const upstream = await fetch(target, { method: req.method, headers, body, redirect: 'manual' });
   logGameResponse(req, target, upstream, started);
+  if (isYoutubeVideoHost(target.hostname) && upstream.status >= 200 && upstream.status < 400) {
+    youtubeVideoHostBySession.set(sessionId(req), { hostname: target.hostname.toLowerCase(), seenAt: Date.now() });
+  }
 
   const out = new Headers(upstream.headers);
    for (const n of ['content-security-policy','content-security-policy-report-only','x-frame-options',
