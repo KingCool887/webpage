@@ -1,21 +1,19 @@
-# Render proxy diagnostics
+# Website Viewer Proxy
 
-The proxy serves `index.html` and forwards site requests from the embedded page. It removes incoming client-IP forwarding headers before sending requests upstream, so target sites see the proxy service's network address rather than the visitor's address. Run it with `npm start`; Render supplies the listening port through `PORT`. `users.json` controls which access keys are accepted.
+A Node.js web service that serves a simple viewer and forwards supported HTTP(S) page requests through the service. Run it locally with npm start; Render supplies the PORT environment variable. users.json contains the access keys.
 
-## Capturing game startup errors
+## How it works
 
-The injected page runtime reports uncaught JavaScript exceptions, unhandled promise rejections, failed element resources, and blocked service-worker registration attempts to the proxy. It sends only the event type, a shortened message, the source filename, and line/column numbers. It does not send cookies, request bodies, full source URLs, or stack traces. A page sends at most 30 reports per load; the server retains the newest 300 in memory. Target service workers are disabled because they would share the proxy's origin with the launcher and every proxied site. The Worker constructor observer is disabled so game workers use the browser's native constructor.
+The viewer loads a selected site in an iframe. The server rebases links and redirects into a path containing the encoded origin, while a small page runtime rebases fetch, XHR, sendBeacon, and WebSocket requests. HTML and CSS response bodies are rewritten; other bodies stream through the proxy. The page remains in the computer's browser, so this is not a remote browser or a pixel stream.
 
-After deploying, reload the game and wait for its error screen. In Render's service logs, search for `[client-diag]`. These are the page-side errors associated with the load.
+The service rejects private and local target addresses. Access keys are exchanged for an HttpOnly cookie and are not forwarded to target sites. The proxy strips common client-IP forwarding headers before making upstream requests.
 
-The proxy also logs `[game-net]` lines for Deadshot's startup files and matchmaking admission request. They include upstream status, content type, declared content length, elapsed time, and (for streamed files) actual bytes forwarded and whether the transfer completed. Query strings and response bodies are omitted.
+## Diagnostics
 
-The launcher does not set cross-origin isolation headers globally, so embedded sites can load their required cross-origin resources. Deadshot's proxied HTML still receives COEP and CORP headers for its Unity Web build; this does not guarantee cross-origin isolation inside an iframe, which can require COOP/COEP on the top-level document.
+The injected runtime reports a limited number of uncaught script errors, rejected promises, failed element resources, and blocked service-worker registrations. Reports omit request bodies and full source URLs. Authenticated users can view the in-memory list at /__logs; it resets when the process restarts.
 
-You can also open `/__logs` on the Render service while signed in. It returns the in-memory diagnostic entries as JSON. `/__logs?after=<id>` returns entries newer than the supplied numeric ID. Both routes require the normal proxy access cookie.
+## Compatibility limits
 
-The in-memory list is cleared when Render restarts the process. Render's own console log retention is separate and may still preserve `[client-diag]` lines.
+Sites with service-worker requirements, strict origin-bound storage, cross-origin isolation, DRM video, WebRTC, or other browser security assumptions may not work in a path-rewriting proxy. Multiple proxied sites share the viewer's origin, so target service workers remain disabled. The target site's URL is represented in the proxy request path; this service does not hide it from the browser or from software inspecting browser requests.
 
-## Limits
-
-These diagnostics do not decode encrypted reports sent by the game, or see failures that the game catches and handles internally. An empty diagnostic list means no captured page or worker exception was reported; it does not prove the game initialized successfully.
+A free Render web service may spin down while idle and take time to start again. That affects availability, not the proxy's request-rewriting behavior.

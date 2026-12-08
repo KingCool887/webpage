@@ -34,12 +34,8 @@ const CLIENT_IP_HEADERS = new Set([
 const clientDiagnostics = [];
 let nextDiagnosticId = 1;
 
-const lastMatchIpByTarget = new Map();   // `${sessionId}:${targetOrigin}` -> 32-hex
 const proxyHostTargets = new Map();       // sanitized req.host -> target origin (for legacy /ws)
 const wsCountByKey = new Map();
-const youtubeVideoHostBySession = new Map();
-const YOUTUBE_VIDEO_HOST_TTL_MS = 5 * 60 * 1000;
-const YOUTUBE_VIDEO_HOST_WAIT_MS = 2500;
 
 // ---------- users ----------
 let VALID_KEYS = new Set();
@@ -67,7 +63,7 @@ function sessionId(req) {
 function checkAuth(req, res) {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
   // The access key is accepted only on the launcher URL. Proxied sites use
-  // ordinary `key` query parameters for their own APIs (including YouTube).
+  // ordinary key query parameters on their own proxied requests.
   const q = url.pathname === '/' ? url.searchParams.get('key') : null;
   if (q) {
     if (!VALID_KEYS.has(q)) {
@@ -113,9 +109,6 @@ function isPrivateAddress(a) {
 async function validatePublicTarget(t) {
   const h = t.hostname.toLowerCase();
   
-  // Bypass validation for known game domains to prevent dynamic DNS errors
-  if (h.endsWith('.party.deadshot.io') || h === 'party.deadshot.io' || h === 'matchmaking.deadshot.io') return;
-  
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) throw new Error('Local addr.');
   if (net.isIP(h)) { if (isPrivateAddress(h)) throw new Error('Private addr.'); return; }
   const ans = await lookup(h, { all: true, verbatim: true });
@@ -143,9 +136,6 @@ function rewriteHtml(html, target) {
   const ap = new RegExp(`(\\b(?:${attrs.join('|')})\\s*=\\s*)(["'])(.*?)\\2`, 'gis');
   let out = html.replace(ap, (m, p, q, v) => `${p}${q}${resolveLink(v, target)}${q}`);
   out = out.replace(/<meta\b[^>]*http-equiv\s*=\s*(["'])?content-security-policy\1?[^>]*>/gi, '');
-  // Let Unity's preload tags work; the proxy streams them correctly.
-  // Remove preload links for the main asset to force a standard fetch through our shim
-  out = out.replace(/<link\b[^>]*rel=["']preload["'][^>]*final\.pkg[^>]*>/gi, '');
   out = out.replace(/srcset\s*=\s*(["'])(.*?)\1/gis, (m, q, v) => {
     const items = v.split(',').map(item => {
       const parts = item.trim().split(/\s+/);
@@ -157,10 +147,9 @@ function rewriteHtml(html, target) {
   out = out.replace(/<style\b([^>]*)>([\s\S]*?)<\/style\s*>/gi, (m, a, css) => `<style${a}>${rewriteCss(css, target)}</style>`);
   out = out.replace(/\sstyle=(['"])(.*?)\1/gi, (m, q, css) => ` style=${q}${rewriteCss(css, target)}${q}`);
 
-  // runtime: NO WebSocket monkey-patch. Everything else patched.
+  // Rebase browser network APIs to the selected target.
   const runtime = `<script>(function(){
     var TARGET_BASE = ${JSON.stringify(target.href)};
-    var TARGET_HOSTNAME = new URL(TARGET_BASE).hostname;
     var NATIVE_FETCH = window.fetch.bind(window);
     var NATIVE_BEACON = navigator.sendBeacon ? navigator.sendBeacon.bind(navigator) : null;
 
@@ -174,16 +163,12 @@ function rewriteHtml(html, target) {
         if (current.protocol !== 'http:' && current.protocol !== 'https:') return value;
         // A relative API URL passed through Request() is already resolved
         // against the proxy's origin. Rebase that URL to the actual target so
-        // requests such as /youtubei/v1/search do not loop back into this app.
+        // relative API requests do not loop back into this app.
         if (current.origin === location.origin && !current.pathname.startsWith('/p/') && !current.pathname.startsWith('/_ws/')) {
           current = new URL(current.pathname + current.search + current.hash, TARGET_BASE);
         }
         if (current.pathname.indexOf('/p/') === 0) return current.pathname + current.search;
         if (current.pathname.indexOf('/_ws/') === 0) return current.pathname + current.search;
-        
-        if (current.hostname.indexOf('.') < 0) {
-          current.hostname = current.hostname + '.party.' + TARGET_HOSTNAME;
-        }
         
         return '/p/' + encode(current.origin) + current.pathname + current.search;
       } catch (e) { return value; }
@@ -192,11 +177,6 @@ function rewriteHtml(html, target) {
     window.fetch = async function(input, init){
       var request = input instanceof Request ? input : new Request(input, init);
       var url = request.url;
-      
-      if (url.startsWith('https://') && url.indexOf('.') < 0) {
-        console.log('[fetch-mock]', url);
-        return new Response(null, { status: 200, headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' } });
-      }
       
       var proxified = proxify(url);
       var opts = {
@@ -245,9 +225,6 @@ function rewriteHtml(html, target) {
         if (url != null) {
           try {
             var u = new URL(url, TARGET_BASE);
-            if (u.hostname.indexOf('.') < 0) {
-              u.hostname = u.hostname + '.party.' + TARGET_HOSTNAME;
-            }
             var alreadyProxied = (u.hostname === location.hostname && u.pathname.indexOf('/_ws/') === 0);
             if (!alreadyProxied && (u.protocol === 'ws:' || u.protocol === 'wss:' || u.protocol === 'http:' || u.protocol === 'https:')) {
               var isSecure = u.protocol === 'wss:' || u.protocol === 'https:';
@@ -266,7 +243,7 @@ function rewriteHtml(html, target) {
       }
     });
 
-    // Mask the Proxy so Unity's security checks pass perfectly
+    // Preserve constructor identity for sites that inspect WebSocket.
     Object.defineProperty(WSProxy, 'name', { value: 'WebSocket' });
     Object.defineProperty(WSProxy, 'toString', { value: NativeWebSocket.toString.bind(NativeWebSocket) });
     WSProxy.prototype = NativeWebSocket.prototype;
@@ -332,9 +309,7 @@ function rewriteHtml(html, target) {
       }
     } catch {}
 
-    // CONTROL RUN: leave the game's Worker constructor completely native to
-    // test whether wrapping it interferes with Unity startup. Re-enable only
-    // after comparing this run with the WorkerProxy observer enabled.
+    // Keep Worker native to preserve browser transfer and identity semantics.
     var observeWorkerErrors = false;
     if (observeWorkerErrors && typeof window.Worker === 'function') {
       var NativeWorker = window.Worker;
@@ -367,8 +342,7 @@ function rewriteHtml(html, target) {
 
 // ---------- cookies ----------
 // Note: cookies are scoped to Path=/ (not /p/<token>/) so they are also sent
-// on /_ws/ WebSocket upgrades. Without this, session cookies set on the page
-// are missing on the party socket and the server rejects the handshake.
+// on /_ws/ WebSocket upgrades so the proxied page session remains available.
 function rewriteSetCookie(cookie, target) {
   let out = cookie.replace(/;\s*domain=[^;]*/i, '');
   out = out.replace(/;\s*path=[^;]*/i, '; Path=/');
@@ -390,64 +364,9 @@ async function readRequestBody(req, limit = MAX_REQUEST_BYTES) {
   return size ? Buffer.concat(chunks) : undefined;
 }
 
-function shouldLogGameResponse(target) {
-  const host = target.hostname.toLowerCase();
-  const pathname = target.pathname.toLowerCase();
-  if (host === 'matchmaking.deadshot.io') return true;
-  if (host === 'deadshot.io') {
-    return pathname === '/'
-      || /\.(pkg|bin|wasm)$/i.test(pathname)
-      || /worker|draco/i.test(pathname)
-      || pathname.startsWith('/fonts/')
-      || pathname.startsWith('/audio/');
-  }
-  return host.endsWith('.deadshot.io') && /\.(js|pkg|bin|wasm)$/i.test(pathname);
-}
-
-function logGameResponse(req, target, upstream, started, detail = '') {
-  if (!shouldLogGameResponse(target)) return;
-  const contentType = upstream.headers.get('content-type') || 'unknown';
-  const length = upstream.headers.get('content-length') || 'unknown';
-  const range = upstream.headers.get('content-range');
-  console.log(`[game-net] ${req.method} ${target.hostname}${target.pathname} -> ${upstream.status} type=${contentType} length=${length}${range ? ` range=${range}` : ''} elapsed=${Date.now() - started}ms${detail ? ` ${detail}` : ''}`);
-}
-
-function isYoutubeVideoHost(hostname) {
-  return /^rr\d+---sn-[a-z0-9-]+\.googlevideo\.com$/i.test(hostname);
-}
-
-async function recentYoutubeVideoHost(sessionKey, excludedHost) {
-  const deadline = Date.now() + YOUTUBE_VIDEO_HOST_WAIT_MS;
-  do {
-    const previous = youtubeVideoHostBySession.get(sessionKey);
-    if (previous && previous.hostname !== excludedHost
-      && Date.now() - previous.seenAt < YOUTUBE_VIDEO_HOST_TTL_MS) return previous.hostname;
-    if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  } while (Date.now() < deadline);
-  return null;
-}
-
 async function proxyRequest(req, res, target) {
-  const started = Date.now();
   const originalTargetOrigin = target.origin;
-  const isYoutubeVideoRequest = target.pathname === '/videoplayback' && isYoutubeVideoHost(target.hostname);
-  try {
-    await validatePublicTarget(target);
-  } catch (error) {
-    const originalHost = target.hostname.toLowerCase();
-    const fallbackHost = isYoutubeVideoRequest && error.code === 'ENOTFOUND'
-      ? await recentYoutubeVideoHost(sessionId(req), originalHost)
-      : null;
-    if (!fallbackHost) {
-      throw error;
-    }
-
-    target = new URL(target.href);
-    target.hostname = fallbackHost;
-    await validatePublicTarget(target);
-    console.log(`[youtube] video CDN DNS miss for ${originalHost}; retrying through recent working CDN host`);
-  }
+  await validatePublicTarget(target);
 
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
@@ -487,10 +406,6 @@ async function proxyRequest(req, res, target) {
   const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readRequestBody(req);
   
   const upstream = await fetch(target, { method: req.method, headers, body, redirect: 'manual' });
-  logGameResponse(req, target, upstream, started);
-  if (isYoutubeVideoHost(target.hostname) && upstream.status >= 200 && upstream.status < 400) {
-    youtubeVideoHostBySession.set(sessionId(req), { hostname: target.hostname.toLowerCase(), seenAt: Date.now() });
-  }
 
   const out = new Headers(upstream.headers);
    for (const n of ['content-security-policy','content-security-policy-report-only','x-frame-options',
@@ -534,13 +449,6 @@ async function proxyRequest(req, res, target) {
   if (/text\/html|application\/xhtml\+xml/i.test(ct)) {
     const html = rewriteHtml(await upstream.text(), target);
     headerObj['content-type'] = 'text/html; charset=utf-8';
-    if (target.hostname.toLowerCase() === 'deadshot.io') {
-      // Unity Web builds that use SharedArrayBuffer need a cross-origin
-      // isolated document. The original headers are removed above because
-      // this proxy changes the document origin, so provide the policy here.
-      headerObj['cross-origin-embedder-policy'] = 'require-corp';
-      headerObj['cross-origin-resource-policy'] = 'cross-origin';
-    }
     res.writeHead(upstream.status, headerObj);
     return res.end(html);
   }
@@ -550,11 +458,11 @@ async function proxyRequest(req, res, target) {
     res.writeHead(upstream.status, headerObj);
     return res.end(css);
   }
-  if (/application\/json/i.test(ct) || (ct.includes('text/plain') && target.hostname.includes('matchmaking'))) {
+  if (/application\/json/i.test(ct)) {
     const text = await upstream.text();
     console.log(`[json] ${target.hostname}${target.pathname.slice(0, 40)} (${text.length}B)`);
     // WebSocket Origin belongs to the page hosting the game, not the API
-    // endpoint that returned the socket URL (for example matchmaking.deadshot.io).
+    // endpoint that returned the socket URL.
     const originToken = Buffer.from(pageOrigin || target.origin, 'utf8').toString('base64url');
     const wsScheme = (req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted) ? 'wss' : 'ws';
     const rewritten = text.replace(/(["'])wss?:\/\/[^"']+\1/gi, (match, q) => {
@@ -569,22 +477,6 @@ async function proxyRequest(req, res, target) {
 
   // Stream the response to avoid memory buffering issues with large files
   const ds = Readable.fromWeb(upstream.body);
-  const trackBytes = shouldLogGameResponse(target);
-  let responseBytes = 0;
-  let responseLogged = false;
-  if (trackBytes) {
-    ds.on('data', (chunk) => { responseBytes += chunk.length; });
-    const finishLog = (result) => {
-      if (responseLogged) return;
-      responseLogged = true;
-      logGameResponse(req, target, upstream, started, `streamed=${responseBytes}B ${result}`);
-    };
-    ds.once('end', () => finishLog('complete'));
-    ds.once('error', (error) => finishLog(`stream-error=${error.name || 'Error'}`));
-    res.once('close', () => {
-      if (!res.writableFinished) finishLog('downstream-aborted');
-    });
-  }
   res.writeHead(upstream.status, headerObj);
   ds.on('error', () => { if (!res.destroyed) res.destroy(); });
   res.on('close', () => { if (!res.writableFinished) ds.destroy(); });
@@ -646,26 +538,6 @@ async function relayUpgrade(req, client, head, target, originOverride, sid) {
     console.log(`[ws] upstream accepted: ${statusLine} sid=${sid.slice(0, 8)}`);
     client.write(buf);
     upstream.removeListener('data', onData);
-
-    // Match IP capture: sniff party socket traffic
-    if (target.hostname.startsWith('party.') || target.hostname.includes('.party.') || target.hostname.startsWith('ip_')) {
-      const needle = Buffer.from([0xa2, 0x69, 0x70, 0xd9, 0x20]);
-      let tail = Buffer.alloc(0);
-      upstream.on('data', (c) => {
-        const comb = Buffer.concat([tail, c]);
-        let idx = 0;
-        while ((idx = comb.indexOf(needle, idx)) !== -1) {
-          const hex = comb.slice(idx + needle.length, idx + needle.length + 32).toString('ascii');
-          if (/^[0-9a-f]{32}$/.test(hex) && originOverride) {
-            lastMatchIpByTarget.set(`${sid}:${originOverride}`, hex);
-            console.log(`[proxy] match ip captured ${hex.slice(0, 8)}... sid=${sid.slice(0, 8)}`);
-          }
-          idx += needle.length;
-        }
-        tail = comb.slice(-80);
-      });
-    }
-
     upstream.pipe(client);
   };
   upstream.on('data', onData);
@@ -756,7 +628,7 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
     } catch { return res.writeHead(500).end('index.html missing'); }
   }
 
-  // Fallback for Web Worker / relative requests (like final.pkg)
+  // Fallback for relative requests from workers and other contexts.
   let refererTarget = null;
   if (req.headers.referer) {
     try {
@@ -770,17 +642,6 @@ const server = http.createServer({ timeout: 0 }, async (req, res) => {
     const host = String(req.headers.host || '').split(':')[0];
     refererTarget = proxyHostTargets.get(host);
   }
-
-  // Deadshot's root service worker would be installed on this proxy origin,
-  // which is shared by the launcher and every proxied site. Block its script
-  // server-side as a deterministic isolation test, even if page-side patching
-  // did not intercept the registration call.
-  if (refererTarget === 'https://deadshot.io' && local.pathname === '/sw.js') {
-    console.log('[proxy] blocked Deadshot service worker script');
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end('Service workers are disabled for this proxied site.');
-  }
-
   if (refererTarget) {
     try {
       const target = new URL(local.pathname + local.search, refererTarget);
@@ -844,32 +705,12 @@ server.on('upgrade', async (req, client, head) => {
         if (fallback) pageTarget = new URL(fallback);
       }
       if (!pageTarget) throw new Error('No target for WS upgrade.');
-
-          // Check if the relative URL contains a full hostname (e.g., /p/<token>/ip_a5d8.../ws)
-          const pMatch = local.pathname.match(/^\/p\/[A-Za-z0-9_-]+\/([^/]+)(\/.*)?$/);
-          let wsHost, wsPath;
-          
-          if (pMatch) {
-            wsHost = pMatch[1];
-            wsPath = pMatch[2] || '/';
-          } else {
-            const matchKey = `${sid}:${pageTarget.origin}`;
-            const matchIp = lastMatchIpByTarget.get(matchKey);
-            wsHost = matchIp
-              ? `ip_${matchIp}.party.${pageTarget.hostname}`
-              : `party.${pageTarget.hostname}`;
-            wsPath = local.pathname;
-          }
-          
-          if (wsHost.indexOf('.') < 0) {
-            wsHost = wsHost + '.party.' + pageTarget.hostname;
-          }
-          
-          const search = local.search && !local.searchParams.has('__k') ? local.search : '';
-          target = new URL(`wss://${wsHost}${wsPath}${search}`);
-          originOverride = pageTarget.origin;
-          await validatePublicTarget(target);
-          console.log(`[ws] fallback -> ${target.href} origin=${originOverride} sid=${sid.slice(0, 8)}`);
+      const wsProtocol = pageTarget.protocol === 'https:' ? 'wss:' : 'ws:';
+      const search = local.search;
+      target = new URL(wsProtocol + '//' + pageTarget.host + local.pathname + search);
+      originOverride = pageTarget.origin;
+      await validatePublicTarget(target);
+      console.log('[ws] relative target resolved from proxied page origin');
     }
   } catch (e) {
     console.log(`[ws] rejected: ${e.message} sid=${sid.slice(0, 8)}`);
