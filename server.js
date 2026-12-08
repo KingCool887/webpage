@@ -440,7 +440,13 @@ async function proxyRequest(req, res, target) {
     } catch {}
   }
   if (req.headers.origin) headers.set('origin', pageOrigin || target.origin);
-  proxyHostTargets.set(String(req.headers.host || '').split(':')[0], pageOrigin || target.origin);
+  const proxyHost = String(req.headers.host || '').split(':')[0];
+  const isPageNavigation = req.headers['sec-fetch-mode'] === 'navigate'
+    || ['document', 'iframe'].includes(req.headers['sec-fetch-dest']);
+  // Keep the fallback host associated with the proxied page. API/CDN calls
+  // share the Render host, so recording their target origin here makes later
+  // relative page assets incorrectly resolve against the last API/CDN host.
+  if (pageOrigin || isPageNavigation) proxyHostTargets.set(proxyHost, pageOrigin || target.origin);
 
   const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readRequestBody(req);
   
