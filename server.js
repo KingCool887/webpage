@@ -1,4 +1,5 @@
 const http = require('node:http');
+const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
@@ -111,12 +112,78 @@ async function validatePublicTarget(t) {
   const h = t.hostname.toLowerCase();
   
   // Bypass validation for known game domains to prevent dynamic DNS errors
-  if (h.endsWith('.party.deadshot.io') || h === 'party.deadshot.io' || h === 'matchmaking.deadshot.io') return;
+  if (h.endsWith('.party.deadshot.io') || h === 'party.deadshot.io' || h === 'matchmaking.deadshot.io') return null;
   
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) throw new Error('Local addr.');
-  if (net.isIP(h)) { if (isPrivateAddress(h)) throw new Error('Private addr.'); return; }
+  const family = net.isIP(h);
+  if (family) {
+    if (isPrivateAddress(h)) throw new Error('Private addr.');
+    return [{ address: h, family }];
+  }
   const ans = await lookup(h, { all: true, verbatim: true });
   if (!ans.length || ans.some(a => isPrivateAddress(a.address))) throw new Error('Did not resolve public.');
+  return ans;
+}
+
+function requestUpstream(target, { method, headers, body, addresses }) {
+  const transport = target.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const requestHeaders = Object.fromEntries(headers.entries());
+    if (body != null && !Object.keys(requestHeaders).some((name) => name.toLowerCase() === 'content-length')) {
+      requestHeaders['content-length'] = String(body.length);
+    }
+    const options = {
+      method,
+      headers: requestHeaders,
+    };
+    if (addresses?.length) {
+      // Pin the connection to the exact public addresses checked above. This
+      // avoids a second DNS lookup changing/failing between validation and
+      // connect, while the URL hostname still supplies Host and TLS SNI.
+      options.lookup = (_hostname, lookupOptions, callback) => {
+        const requestedFamily = typeof lookupOptions === 'number' ? lookupOptions : lookupOptions?.family;
+        const matching = requestedFamily ? addresses.filter((a) => a.family === requestedFamily) : addresses;
+        const candidates = matching.length ? matching : addresses;
+        if (lookupOptions && typeof lookupOptions === 'object' && lookupOptions.all) {
+          callback(null, candidates.map(({ address, family }) => ({ address, family })));
+          return;
+        }
+        callback(null, candidates[0].address, candidates[0].family);
+      };
+    }
+
+    const request = transport.request(target, options, (response) => {
+      const responseHeaders = new Headers();
+      for (const [name, value] of Object.entries(response.headers)) {
+        if (value == null) continue;
+        if (Array.isArray(value)) {
+          for (const item of value) responseHeaders.append(name, item);
+        } else {
+          responseHeaders.append(name, value);
+        }
+      }
+
+      const status = response.statusCode || 502;
+      const responseBody = method === 'HEAD' || [204, 304].includes(status)
+        ? null
+        : Readable.toWeb(response);
+      if (!responseBody) response.resume();
+
+      resolve({
+        status,
+        headers: responseHeaders,
+        body: responseBody,
+        text: async () => {
+          if (!responseBody) return '';
+          const chunks = [];
+          for await (const chunk of Readable.fromWeb(responseBody)) chunks.push(chunk);
+          return Buffer.concat(chunks).toString('utf8');
+        },
+      });
+    });
+    request.once('error', reject);
+    request.end(body);
+  });
 }
 
 // ---------- rewriting ----------
@@ -411,7 +478,7 @@ function logGameResponse(req, target, upstream, started, detail = '') {
 
 async function proxyRequest(req, res, target) {
   const started = Date.now();
-  await validatePublicTarget(target);
+  const addresses = await validatePublicTarget(target);
 
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
@@ -424,8 +491,8 @@ async function proxyRequest(req, res, target) {
     .filter(c => c && !c.startsWith(COOKIE_NAME + '=')).join('; ');
   if (cookie) headers.set('cookie', cookie);
   
-  // Force identity encoding so Content-Length matches the actual bytes sent.
-  // Node's fetch decompresses gzip by default, which breaks the Content-Length.
+  // Request identity encoding so the upstream Content-Length matches the
+  // bytes streamed back by Node's HTTP client.
   headers.set('accept-encoding', 'identity');
   let pageOrigin = null;
   if (req.headers.referer) {
@@ -450,7 +517,7 @@ async function proxyRequest(req, res, target) {
 
   const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readRequestBody(req);
   
-  const upstream = await fetch(target, { method: req.method, headers, body, redirect: 'manual' });
+  const upstream = await requestUpstream(target, { method: req.method, headers, body, addresses });
   logGameResponse(req, target, upstream, started);
 
   const out = new Headers(upstream.headers);
