@@ -16,6 +16,21 @@ const COOKIE_NAME = '__proxy_access';
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_WS_PER_SESSION = 20;
 const MAX_CLIENT_DIAGNOSTICS = 300;
+const CLIENT_IP_HEADERS = new Set([
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-client-ip',
+  'x-original-forwarded-for',
+  'x-real-ip',
+  'x-client-ip',
+  'x-cluster-client-ip',
+  'x-envoy-external-address',
+  'x-azure-clientip',
+  'x-appengine-user-ip',
+  'cf-connecting-ip',
+  'true-client-ip',
+  'fastly-client-ip',
+]);
 const clientDiagnostics = [];
 let nextDiagnosticId = 1;
 
@@ -401,7 +416,7 @@ async function proxyRequest(req, res, target) {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     const lower = name.toLowerCase();
-    if (['host', 'connection', 'content-length', 'accept-encoding', 'origin', 'referer', 'cookie'].includes(lower)) continue;
+    if (CLIENT_IP_HEADERS.has(lower) || ['host', 'connection', 'content-length', 'accept-encoding', 'origin', 'referer', 'cookie'].includes(lower)) continue;
     if (Array.isArray(value)) headers.set(name, value.join(', '));
     else headers.set(name, value);
   }
@@ -550,6 +565,7 @@ async function relayUpgrade(req, client, head, target, originOverride, sid) {
     let hasOrigin = false;
     for (const [name, value] of Object.entries(req.headers)) {
       const lower = name.toLowerCase();
+      if (CLIENT_IP_HEADERS.has(lower)) continue;
       if (lower === 'host') { lines.push(`Host: ${target.host}`); continue; }
       if (lower === 'origin') { hasOrigin = true; lines.push(`Origin: ${originOverride || target.origin.replace(/^wss?:/i, 'https:')}`); continue; }
       if (lower === 'cookie') {

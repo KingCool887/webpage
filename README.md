@@ -1,6 +1,6 @@
 # Render proxy diagnostics
 
-The proxy serves `index.html` and forwards site requests from the embedded page. Run it with `npm start`; Render supplies the listening port through `PORT`. `users.json` controls which access keys are accepted.
+The proxy serves `index.html` and forwards site requests from the embedded page. It removes incoming client-IP forwarding headers before sending requests upstream, so target sites see the proxy service's network address rather than the visitor's address. Run it with `npm start`; Render supplies the listening port through `PORT`. `users.json` controls which access keys are accepted.
 
 ## Capturing game startup errors
 
