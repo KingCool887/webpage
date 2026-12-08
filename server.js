@@ -39,6 +39,7 @@ const proxyHostTargets = new Map();       // sanitized req.host -> target origin
 const wsCountByKey = new Map();
 const youtubeVideoHostBySession = new Map();
 const YOUTUBE_VIDEO_HOST_TTL_MS = 5 * 60 * 1000;
+const YOUTUBE_VIDEO_HOST_WAIT_MS = 2500;
 
 // ---------- users ----------
 let VALID_KEYS = new Set();
@@ -415,6 +416,18 @@ function isYoutubeVideoHost(hostname) {
   return /^rr\d+---sn-[a-z0-9-]+\.googlevideo\.com$/i.test(hostname);
 }
 
+async function recentYoutubeVideoHost(sessionKey, excludedHost) {
+  const deadline = Date.now() + YOUTUBE_VIDEO_HOST_WAIT_MS;
+  do {
+    const previous = youtubeVideoHostBySession.get(sessionKey);
+    if (previous && previous.hostname !== excludedHost
+      && Date.now() - previous.seenAt < YOUTUBE_VIDEO_HOST_TTL_MS) return previous.hostname;
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  return null;
+}
+
 async function proxyRequest(req, res, target) {
   const started = Date.now();
   const originalTargetOrigin = target.origin;
@@ -422,15 +435,14 @@ async function proxyRequest(req, res, target) {
   try {
     await validatePublicTarget(target);
   } catch (error) {
-    const previous = youtubeVideoHostBySession.get(sessionId(req));
-    const fallbackHost = previous && Date.now() - previous.seenAt < YOUTUBE_VIDEO_HOST_TTL_MS
-      ? previous.hostname
+    const originalHost = target.hostname.toLowerCase();
+    const fallbackHost = isYoutubeVideoRequest && error.code === 'ENOTFOUND'
+      ? await recentYoutubeVideoHost(sessionId(req), originalHost)
       : null;
-    if (!isYoutubeVideoRequest || error.code !== 'ENOTFOUND' || !fallbackHost || fallbackHost === target.hostname.toLowerCase()) {
+    if (!fallbackHost) {
       throw error;
     }
 
-    const originalHost = target.hostname.toLowerCase();
     target = new URL(target.href);
     target.hostname = fallbackHost;
     await validatePublicTarget(target);
